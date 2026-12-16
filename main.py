@@ -1,226 +1,211 @@
-"""Minimum vertex cover size, exact and fast for N <= 40.
+"""Exact minimum vertex cover sizes for batches of graphs with N <= 40.
 
-Method: answer = N - alpha (maximum independent set size), per connected
-component. Bipartite components are solved by Koenig's theorem (maximum
-matching: greedy + Kuhn augmentations). Other components use a bitmask
-branch-and-bound for alpha in the BBMC/Tomita style: candidate set as a
-Python int, greedy clique-cover colouring of the candidates (each colour
-class is a clique, so the class index bounds how many more independent
-vertices a branch can add), branching on the highest colour class first,
-with a greedy independent set as the initial incumbent. Vertices are
-relabelled by ascending degree when the edge list is short enough for the
-relabel to pay for itself; that ordering makes the clique cover much
-tighter on graphs whose degrees vary.
+For every connected component the cover size is derived from the size of
+a maximum independent set (cover = vertices - alpha), except bipartite
+components where Koenig's theorem equates the cover with a maximum
+matching.  Non-bipartite components run a bitmask branch-and-bound in
+the Tomita/BBMC family: candidates live in one Python int, a greedy
+clique cover colours them (each colour class is a clique, hence holds
+at most one independent vertex, so the class index bounds the branch),
+and branching starts at the highest colour class.  A greedy independent
+set seeds the incumbent.  Sparse graphs are relabelled by ascending
+degree first, which tightens the clique cover considerably.
 """
 from os import listdir
 
 
-def matching(adj, left):
-    """Maximum matching size; left is a mask of one bipartite side."""
-    match_r = {}
-    matched = set()
-    used = 0
-    m = left
-    while m:
-        lsb = m & -m
-        v = lsb.bit_length() - 1
-        m ^= lsb
-        avail = adj[v] & ~used
-        if avail:
-            b = avail & -avail
-            match_r[b.bit_length() - 1] = v
-            matched.add(v)
-            used |= b
+def max_matching(adj, side):
+    """Maximum matching cardinality; ``side`` masks one bipartite part."""
+    partner = {}
+    taken = 0
+    greedy_done = set()
+    rest = side
+    while rest:
+        bit = rest & -rest
+        v = bit.bit_length() - 1
+        rest ^= bit
+        free = adj[v] & ~taken
+        if free:
+            pick = free & -free
+            partner[pick.bit_length() - 1] = v
+            greedy_done.add(v)
+            taken |= pick
 
-    def kuhn(v, vis):
-        mm = adj[v]
-        while mm:
-            b = mm & -mm
-            u = b.bit_length() - 1
-            mm ^= b
-            if vis >> u & 1:
+    def augment(v, seen):
+        nbrs = adj[v]
+        while nbrs:
+            bit = nbrs & -nbrs
+            u = bit.bit_length() - 1
+            nbrs ^= bit
+            if seen >> u & 1:
                 continue
-            vis |= b
-            if u not in match_r or kuhn(match_r[u], vis):
-                match_r[u] = v
+            seen |= bit
+            if u not in partner or augment(partner[u], seen):
+                partner[u] = v
                 return True
         return False
 
-    cnt = len(matched)
-    m = left
-    while m:
-        lsb = m & -m
-        v = lsb.bit_length() - 1
-        m ^= lsb
-        if v not in matched and kuhn(v, 0):
-            cnt += 1
-    return cnt
+    size = len(greedy_done)
+    rest = side
+    while rest:
+        bit = rest & -rest
+        v = bit.bit_length() - 1
+        rest ^= bit
+        if v not in greedy_done and augment(v, 0):
+            size += 1
+    return size
 
 
-def solve(adj, n):
-    """Exact minimum vertex cover size of one graph (adjacency masks)."""
-    best = 0
+def cover_size(adj, n):
+    """Exact minimum vertex cover size of one graph given adjacency masks."""
+    incumbent = 0
 
-    def expand(mask, cur):
-        nonlocal best
-        if cur + mask.bit_count() <= best:
+    def search(candidates, chosen):
+        nonlocal incumbent
+        if chosen + candidates.bit_count() <= incumbent:
             return
-        if not mask:
-            best = cur
+        if not candidates:
+            incumbent = chosen
             return
+        # Greedy clique cover: repeatedly grow a clique from the pool.
         classes = []
-        append = classes.append
-        rest = mask
-        while rest:
-            cand = rest
-            cm = 0
-            while cand:
-                lsb = cand & -cand
-                v = lsb.bit_length() - 1
-                cm |= lsb
-                rest ^= lsb
-                cand &= adj[v]
-            append(cm)
-        cand = mask
-        for g in range(len(classes) - 1, -1, -1):
-            if cur + g + 1 <= best:
+        pool = candidates
+        while pool:
+            reach = pool
+            clique = 0
+            while reach:
+                bit = reach & -reach
+                clique |= bit
+                pool ^= bit
+                reach &= adj[bit.bit_length() - 1]
+            classes.append(clique)
+        remaining = candidates
+        for idx in range(len(classes) - 1, -1, -1):
+            if chosen + idx + 1 <= incumbent:
                 return
-            m = classes[g]
-            while m:
-                lsb = m & -m
-                v = lsb.bit_length() - 1
-                expand(cand & ~(adj[v] | lsb), cur + 1)
-                cand ^= lsb
-                m ^= lsb
+            members = classes[idx]
+            while members:
+                bit = members & -members
+                v = bit.bit_length() - 1
+                search(remaining & ~(adj[v] | bit), chosen + 1)
+                remaining ^= bit
+                members ^= bit
 
-    full = (1 << n) - 1
-    seen = 0
-    vc = 0
-    while seen != full:
-        start = (full & ~seen)
-        start &= -start
-        comp = start
-        side0 = start
-        side1 = 0
-        frontier = start
-        bip = True
-        side = 0
+    unseen = (1 << n) - 1
+    total = 0
+    while unseen:
+        seed = unseen & -unseen
+        component = seed
+        part_a = seed
+        part_b = 0
+        frontier = seed
+        bipartite = True
+        depth_parity = 0
         while frontier:
-            nb = 0
-            m = frontier
-            while m:
-                b = m & -m
-                nb |= adj[b.bit_length() - 1]
-                m ^= b
-            if bip and nb & (side0 if side == 0 else side1):
-                bip = False
-            nxt = nb & ~comp
-            if side == 0:
-                side1 |= nxt
+            neighbours = 0
+            walk = frontier
+            while walk:
+                bit = walk & -walk
+                neighbours |= adj[bit.bit_length() - 1]
+                walk ^= bit
+            if bipartite and neighbours & (part_a if depth_parity == 0 else part_b):
+                bipartite = False
+            fresh = neighbours & ~component
+            if depth_parity == 0:
+                part_b |= fresh
             else:
-                side0 |= nxt
-            comp |= nxt
-            frontier = nxt
-            side ^= 1
-        seen |= comp
-        k = comp.bit_count()
-        if k <= 1:
+                part_a |= fresh
+            component |= fresh
+            frontier = fresh
+            depth_parity ^= 1
+        unseen &= ~component
+        order = component.bit_count()
+        if order <= 1:
             continue
-        if bip:
-            left = side0 if side0.bit_count() <= side1.bit_count() else side1
-            vc += matching(adj, left)
+        if bipartite:
+            smaller = part_a if part_a.bit_count() <= part_b.bit_count() else part_b
+            total += max_matching(adj, smaller)
         else:
-            closed = 0
-            cnt = 0
-            m = comp
-            while m:
-                lsb = m & -m
-                v = lsb.bit_length() - 1
-                m ^= lsb
-                if not closed & lsb:
-                    cnt += 1
-                    closed |= adj[v] | lsb
-            best = cnt
-            expand(comp, 0)
-            vc += k - best
-    return vc
+            # Greedy independent set as the starting incumbent.
+            blocked = 0
+            greedy = 0
+            walk = component
+            while walk:
+                bit = walk & -walk
+                v = bit.bit_length() - 1
+                walk ^= bit
+                if not blocked & bit:
+                    greedy += 1
+                    blocked |= adj[v] | bit
+            incumbent = greedy
+            search(component, 0)
+            total += order - incumbent
+    return total
 
 
-def relabel_pos(deg, n):
-    order = sorted(range(n), key=deg.__getitem__)
-    pos = [0] * n
-    for i, v in enumerate(order):
-        pos[v] = i
-    return pos
+def degree_positions(degrees, n):
+    """Position of each vertex when sorted by ascending degree."""
+    ranking = sorted(range(n), key=degrees.__getitem__)
+    position = [0] * n
+    for rank, vertex in enumerate(ranking):
+        position[vertex] = rank
+    return position
+
+
+def build_adjacency(pairs, n, relabel):
+    # The brief guarantees u != v; dropping a stray self-loop pair at
+    # least keeps the masks loop-free instead of hanging the search.
+    pairs = [(u, v) for u, v in pairs if u != v]
+    adj = [0] * n
+    if relabel:
+        degrees = [0] * n
+        for u, v in pairs:
+            degrees[u] += 1
+            degrees[v] += 1
+        pos = degree_positions(degrees, n)
+        for u, v in pairs:
+            pu, pv = pos[u], pos[v]
+            adj[pu] |= 1 << pv
+            adj[pv] |= 1 << pu
+    else:
+        for u, v in pairs:
+            adj[u] |= 1 << v
+            adj[v] |= 1 << u
+    return adj
 
 
 def main(in_dir="/input", out_dir="/output"):
-    name = listdir(in_dir)[0]
-    with open(in_dir + "/" + name, "rb") as f:
-        raw = f.read()
-    ans = []
-    if len(raw) > 20000:
-        # Large batch: map each edge line "u v" straight to its endpoints
-        # and bit masks; avoids converting every vertex number to int.
-        vs = [str(i).encode() for i in range(40)]
-        edge = {vs[u] + b" " + vs[v]: (u, 1 << v, v, 1 << u)
-                for u in range(40) for v in range(40) if u != v}
-        lines = raw.split(b"\n")
-        idx = 1
-        for _ in range(int(lines[0])):
-            n, m = map(int, lines[idx].split())
-            idx += 1
-            adj = [0] * n
-            if m <= 360:
-                deg = [0] * n
-                pairs = []
-                for line in lines[idx:idx + m]:
-                    u, bv, v, bu = edge[line]
-                    deg[u] += 1
-                    deg[v] += 1
-                    pairs.append((u, v))
-                pos = relabel_pos(deg, n)
-                for u, v in pairs:
-                    pu = pos[u]
-                    pv = pos[v]
-                    adj[pu] |= 1 << pv
-                    adj[pv] |= 1 << pu
-            else:
-                for line in lines[idx:idx + m]:
-                    u, bv, v, bu = edge[line]
-                    adj[u] |= bv
-                    adj[v] |= bu
-            idx += m
-            ans.append(str(solve(adj, n)))
+    filename = listdir(in_dir)[0]
+    with open(in_dir + "/" + filename, "rb") as handle:
+        payload = handle.read()
+    answers = []
+    if len(payload) > 20000:
+        # Big batch: resolve each "u v" line through a precomputed table
+        # instead of converting every vertex number with int().
+        labels = [str(i).encode() for i in range(40)]
+        edge_table = {labels[u] + b" " + labels[v]: (u, v)
+                      for u in range(40) for v in range(40) if u != v}
+        rows = payload.split(b"\n")
+        cursor = 1
+        for _ in range(int(rows[0])):
+            n, m = map(int, rows[cursor].split())
+            cursor += 1
+            pairs = [edge_table[row] for row in rows[cursor:cursor + m]]
+            cursor += m
+            answers.append(str(cover_size(build_adjacency(pairs, n, m <= 360), n)))
     else:
-        data = list(map(int, raw.split()))
-        idx = 1
-        for _ in range(data[0]):
-            n = data[idx]
-            m = data[idx + 1]
-            idx += 2
-            adj = [0] * n
-            if m <= 360:
-                deg = [0] * n
-                for j in range(idx, idx + 2 * m, 2):
-                    deg[data[j]] += 1
-                    deg[data[j + 1]] += 1
-                pos = relabel_pos(deg, n)
-                for j in range(idx, idx + 2 * m, 2):
-                    u = pos[data[j]]
-                    v = pos[data[j + 1]]
-                    adj[u] |= 1 << v
-                    adj[v] |= 1 << u
-            else:
-                it = iter(data[idx:idx + 2 * m])
-                for u, v in zip(it, it):
-                    adj[u] |= 1 << v
-                    adj[v] |= 1 << u
-            idx += 2 * m
-            ans.append(str(solve(adj, n)))
-    out_name = name.rsplit(".", 1)[0] + ".out"
-    with open(out_dir + "/" + out_name, "wb") as f:
-        f.write(("\n".join(ans) + "\n").encode())
+        numbers = list(map(int, payload.split()))
+        cursor = 1
+        for _ in range(numbers[0]):
+            n, m = numbers[cursor], numbers[cursor + 1]
+            cursor += 2
+            flat = numbers[cursor:cursor + 2 * m]
+            cursor += 2 * m
+            pairs = list(zip(flat[0::2], flat[1::2]))
+            answers.append(str(cover_size(build_adjacency(pairs, n, m <= 360), n)))
+    stem = filename.rsplit(".", 1)[0]
+    with open(out_dir + "/" + stem + ".out", "wb") as handle:
+        handle.write(("\n".join(answers) + "\n").encode())
 
 
 if __name__ == "__main__":
